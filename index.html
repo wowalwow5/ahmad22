@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>اختبار Ichkil — المرحلة الأولى</title>
+<style>
+:root{--bg:#faf8f3;--fg:#1d1b16;--card:#fff;--bd:#d9d3c4;--ac:#1f5f4a;--bad:#a32;--ok:#176b3a}
+@media(prefers-color-scheme:dark){:root{--bg:#161512;--fg:#ece8dd;--card:#201e1a;--bd:#3a362e;--ac:#6cc3a2;--bad:#f08a7c;--ok:#7bd69c}}
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:var(--bg);color:var(--fg);font:16px/1.7 system-ui,"Noto Naskh Arabic",sans-serif}
+h1{font-size:1.2rem;margin:0 0 4px}.sub{opacity:.7;font-size:.85rem;margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
+textarea{width:100%;min-height:120px;font:inherit;font-size:1.1rem;padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg)}
+button{font:inherit;padding:8px 14px;margin:4px 0 4px 6px;border:1px solid var(--ac);background:var(--ac);color:#fff;border-radius:8px}
+button.s{background:transparent;color:var(--ac)}button:disabled{opacity:.45}
+#out{font:1.45rem/2.3 "Amiri","Noto Naskh Arabic","Traditional Arabic",serif;white-space:pre-wrap;min-height:2em}
+ul{list-style:none;padding:0;margin:0}li{padding:2px 0}.ok{color:var(--ok)}.bad{color:var(--bad)}.wait{opacity:.6}
+pre{direction:ltr;text-align:left;white-space:pre-wrap;word-break:break-all;font-size:.75rem;margin:0}
+.note{font-size:.8rem;opacity:.75}
+</style>
+</head>
+<body>
+<h1>اختبار تشغيل Ichkil v0.3.0 على الهاتف</h1>
+<div class="sub">المرحلة الأولى فقط: تحميل النموذج، إنشاء جلسة ONNX، تشغيل الاستدلال. النص لا يُرسل إلى أي خادم.</div>
+
+<div class="card">
+<textarea id="inp" placeholder="أدخل نصًا عربيًا"></textarea>
+<div class="note" id="srcnote"></div>
+<button id="load">١. تحميل النموذج</button>
+<button id="run" disabled>٢. تشكيل النص</button>
+<br>
+<button class="s" id="s1">عينة ١</button>
+<button class="s" id="s2">عينة ٢ (حديث)</button>
+<button class="s" id="s3">اختبار نص طويل</button>
+</div>
+
+<div class="card"><b>النص بعد التشكيل</b><div id="out"></div>
+<button class="s" id="copy" disabled>نسخ النتيجة</button></div>
+
+<div class="card"><b>حالة الاختبارات</b><ul id="steps"></ul></div>
+
+<div class="card"><b>التقرير (أرسله إلي)</b><pre id="rep">—</pre>
+<button class="s" id="copyrep">نسخ التقرير</button></div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
+<script>
+const EXPECTED_SHA="9779e1aca89cebc77a9b92037b7d700c422cdf6c3774d4883f4652f641f3f705";
+const BASES=["model/","https://huggingface.co/ichkil/ichkil/resolve/v0.3.0/"];
+const NL=16;
+const L=["","","\u064E","\u064F","\u0650","\u0652","\u0651","\u0651\u064E","\u0651\u064F","\u0651\u0650","\u064B","\u064C","\u064D","\u0651\u064B","\u0651\u064C","\u0651\u064D"];
+const S1="إن العلم نور يهدي الإنسان إلى طريق الحق، ويعينه على فهم كتاب الله وسنة رسوله.";
+const S2="إنما الأعمال بالنيات، وإنما لكل امرئ ما نوى، فمن كانت هجرته إلى الله ورسوله فهجرته إلى الله ورسوله، ومن كانت هجرته لدنيا يصيبها أو امرأة ينكحها فهجرته إلى ما هاجر إليه";
+const $=id=>document.getElementById(id);
+let session=null,cfg=null,unkId=0,unkWhy="",R={log:[],err:[]};
+
+function step(id,txt,st){let e=$("st-"+id);if(!e){e=document.createElement("li");e.id="st-"+id;$("steps").appendChild(e)}
+e.className=st;e.textContent=(st=="ok"?"✓ ":st=="bad"?"✗ ":"… ")+txt}
+function rep(){$("rep").textContent=["UA: "+navigator.userAgent,"ORT: "+(window.ort?ort.version||"?":"غير محمّل"),...R.log,...R.err.map(x=>"ERROR: "+x)].join("\n")}
+function log(s){R.log.push(s);rep()}
+function fail(id,txt,e){const m=(e&&e.message)||String(e);R.err.push(txt+" — "+m);step(id,txt+": "+m,"bad");rep()}
+
+// ---- pipeline (mirror of the documented ichkil label contract) ----
+function normalizeText(t){
+ t=t.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g,"").normalize("NFC");
+ t=Array.from(t).map(c=>{const p=c.codePointAt(0);return (p>=0xFB50&&p<=0xFDFF)||(p>=0xFE70&&p<=0xFEFF)?c.normalize("NFKC"):c}).join("");
+ t=t.replace(/\u0671/g,"\u0627").replace(/\u06CC/g,"\u064A").replace(/\u06A9/g,"\u0643").replace(/\u06C1/g,"\u0647").normalize("NFC");
+ return t.replace(/\s+/g," ").trim()}
+const strip=t=>normalizeText(t).replace(/[\u064B-\u065F\u0670\u0640]/g,"");
+const isLetter=c=>{const p=c.codePointAt(0);return (p>=0x621&&p<=0x63A)||(p>=0x641&&p<=0x64A)};
+function chunks(s,max=1000){const a=Array.from(s),o=[];let i=0;
+ while(i<a.length){let j=Math.min(i+max,a.length);
+  if(j<a.length){let k=j;while(k>i+max/2&&!/[\s،؛.؟!:]/.test(a[k-1]))k--;if(k>i+max/2)j=k}
+  o.push(a.slice(i,j).join("").trim());i=j}
+ return o.filter(Boolean)}
+
+// ---- loading ----
+async function getBuf(url,prog){const r=await fetch(url,{cache:"force-cache"});
+ if(!r.ok)throw new Error(url+" → HTTP "+r.status);
+ const tot=+r.headers.get("content-length")||0;
+ if(!r.body)return new Uint8Array(await r.arrayBuffer());
+ const rd=r.body.getReader(),cs=[];let g=0;
+ for(;;){const{done,value}=await rd.read();if(done)break;cs.push(value);g+=value.length;prog&&prog(g,tot)}
+ const b=new Uint8Array(g);let o=0;for(const c of cs){b.set(c,o);o+=c.length}return b}
+async function fromAny(name,prog){let last;
+ for(const b of BASES){try{const t=performance.now();const buf=await getBuf(b+name,prog);return{buf,src:b,ms:performance.now()-t}}catch(e){last=e}}
+ throw last}
+const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,"0")).join("");
+
+async function loadModel(){
+ $("load").disabled=true;$("steps").innerHTML="";R={log:[],err:[]};
+ if(!window.ort){fail("ort","تحميل ONNX Runtime Web",new Error("ort غير معرّف (فشل تحميل السكربت من jsdelivr)"));$("load").disabled=false;return}
+ ort.env.wasm.numThreads=1;
+ try{step("cfg","تحميل config.json","wait");
+  const c=await fromAny("config.json");cfg=JSON.parse(new TextDecoder().decode(c.buf));
+  const keys=Object.keys(cfg);log("config من: "+c.src+" | مفاتيح: "+keys.join(","));
+  const s2i=cfg.sym2id||cfg.sym2ID;if(!s2i)throw new Error("لا يوجد sym2id في config.json");
+  cfg.sym2id=s2i;
+  for(const k of ["unk_id","unkId","unk_token_id","unk_idx"])if(Number.isInteger(cfg[k])){unkId=cfg[k];unkWhy="config."+k}
+  if(!unkWhy)for(const k of ["<unk>","<UNK>","[UNK]","UNK","unk","<unk_id>"])if(k in s2i){unkId=s2i[k];unkWhy="sym2id["+k+"]";break}
+  if(!unkWhy)throw new Error("لم يُعثر على رمز <unk> في config.json؛ توقف الاختبار ولن يُفترض رقم (المتوقع حسب التوثيق: 1)");
+  if(unkId!==1)log("تنبيه: رمز المجهول = "+unkId+" بينما المتوقع حسب التوثيق 1 — راجع config.json");
+  log("رمز المجهول: "+unkId+" ← "+unkWhy+" | num_tags="+cfg.num_tags+" | max_seq_len="+cfg.max_seq_len+" | حجم المفردات="+Object.keys(s2i).length);
+  if((cfg.num_tags||NL)!==NL)log("تحذير: num_tags ليس 16 — قد تكون نسخة مختلفة");
+  step("cfg","تحميل config.json ("+c.src+")","ok");
+  step("onnx","تحميل model.onnx","wait");
+  const m=await fromAny("model.onnx",(g,t)=>step("onnx","تحميل model.onnx: "+(g/1048576).toFixed(1)+(t?" / "+(t/1048576).toFixed(1):"")+" MB","wait"));
+  log("model.onnx من: "+m.src+" | الحجم: "+(m.buf.length/1048576).toFixed(2)+" MB | زمن التحميل: "+m.ms.toFixed(0)+" ms");
+  step("onnx","نجاح تحميل model.onnx ("+m.src+")","ok");
+  if(!(window.crypto&&crypto.subtle))throw new Error("لا يمكن التحقق من SHA-256 (الصفحة ليست HTTPS)؛ توقف التشغيل");
+  const h=hex(await crypto.subtle.digest("SHA-256",m.buf));
+  log("إصدار النموذج المطلوب: v0.3.0 | SHA-256 المتوقعة: "+EXPECTED_SHA+"\nSHA-256 الفعلية: "+h);
+  if(h!==EXPECTED_SHA){step("sha","بصمة SHA-256 لا تطابق v0.3.0 — أُوقف التشغيل","bad");throw new Error("SHA-256 mismatch: لن تُنشأ جلسة ONNX لنموذج غير مطابق")}
+  step("sha","بصمة SHA-256 مطابقة لنسخة v0.3.0","ok");
+  step("sess","إنشاء جلسة ONNX (wasm)","wait");const t0=performance.now();
+  session=await ort.InferenceSession.create(m.buf,{executionProviders:["wasm"],graphOptimizationLevel:"all"});
+  log("زمن إنشاء الجلسة: "+(performance.now()-t0).toFixed(0)+" ms | inputs="+session.inputNames+" | outputs="+session.outputNames);
+  step("sess","نجاح إنشاء جلسة ONNX","ok");$("run").disabled=false;
+ }catch(e){fail("load","فشل التحميل",e);$("load").disabled=false}}
+
+// ---- inference ----
+async function diacritizeChunk(s){
+ const ch=Array.from(s),ids=ch.map(c=>cfg.sym2id[c]??unkId);
+ const oov=ch.filter(c=>!(c in cfg.sym2id));
+ const t=new ort.Tensor("int64",BigInt64Array.from(ids,BigInt),[1,ch.length]);
+ const o=await session.run({[session.inputNames[0]]:t});const lg=o[session.outputNames[0]];
+ if(lg.dims.length!==3||lg.dims[1]!==ch.length)throw new Error("شكل المخرجات غير متوقع: ["+lg.dims+"]");
+ const nl=lg.dims[2],d=lg.data,labels=[];let out="";
+ for(let i=0;i<ch.length;i++){let b=0;for(let k=1;k<nl;k++)if(d[i*nl+k]>d[i*nl+b])b=k;labels.push(b);
+  out+=ch[i]+(isLetter(ch[i])?(L[b]||""):"")}
+ return{out,labels,oov,dims:Array.from(lg.dims)}}
+
+async function run(){
+ if(!session)return;$("run").disabled=true;$("out").textContent="";
+ try{step("inf","تنفيذ الاستدلال","wait");
+  const lines=$("inp").value.split("\n");let res=[],normHits=[],allOov=new Set,nChunks=0,tot=0,dims=null,lab0=null,letterOk=true,marks=0,letters=0;
+  const t0=performance.now();
+  for(const ln of lines){const s=strip(ln);if(!s){res.push("");continue}
+   normHits.push(...(ln.match(/[\u0671\u06CC\u06A9\u06C1\uFB50-\uFDFF\uFE70-\uFEFC]/g)||[]));
+   let acc="";
+   for(const c of chunks(s)){const r=await diacritizeChunk(c);nChunks++;tot+=Array.from(c).length;dims=r.dims;lab0=lab0||r.labels;
+    r.oov.forEach(x=>allOov.add(x));acc+=(acc?" ":"")+r.out;
+    if(strip(r.out)!==c)letterOk=false;
+    for(const x of Array.from(r.out))if(/[\u064B-\u0652]/.test(x))marks++;
+    letters+=Array.from(c).filter(isLetter).length}
+   res.push(acc)}
+  const ms=performance.now()-t0;$("out").textContent=res.join("\n");$("copy").disabled=false;
+  step("inf","نجاح تنفيذ الاستدلال","ok");
+  step("outp",marks>0?"ظهرت حركات ناتجة عن النموذج ("+marks+" علامة لـ "+letters+" حرفًا)":"لم تظهر أي حركات",marks>0?"ok":"bad");
+  step("integ","الناتج بعد إزالة الحركات = النص بعد التطبيع (ليس النص الأصلي)",letterOk?"ok":"bad");
+  step("norm",normHits.length?"التطبيع غيّر "+normHits.length+" حرفًا من المدخل: "+Array.from(new Set(normHits)).join(" "):"التطبيع لم يغيّر أي حرف من المدخل",normHits.length?"bad":"ok");
+  log("عدد الحروف العربية المعالجة: "+letters+" | حروف غيّرها التطبيع: "+normHits.length);
+  log("الاستدلال: "+ms.toFixed(0)+" ms لـ "+tot+" حرفًا في "+nChunks+" مقطع | شكل logits: ["+dims+"]");
+  log("رموز خارج المفردات: "+(allOov.size?Array.from(allOov).join(" ").slice(0,200):"لا يوجد"));
+  log("أوسمة أول مقطع (أول 60): "+lab0.slice(0,60).join(","));
+  log("مدخل: "+$("inp").value.slice(0,80)+"\nمخرج: "+res.join("\n").slice(0,160));
+  log("ملاحظة: لا تُرسل النصوص؛ الطلبات الشبكية الوحيدة هي تحميل ملفات النموذج وONNX Runtime.");
+ }catch(e){fail("inf","فشل الاستدلال",e)}
+ $("run").disabled=false}
+
+$("load").onclick=loadModel;$("run").onclick=run;
+$("s1").onclick=()=>$("inp").value=S1;
+$("s2").onclick=()=>{$("inp").value=S2;$("srcnote").textContent="المصدر: صحيح البخاري، كتاب بدء الوحي، الحديث ١ — كُتب النص من الحفظ، فقابله بنسخة موثوقة قبل الاعتماد عليه."};
+$("s3").onclick=()=>{$("inp").value=Array(16).fill(S2).join(" ");$("srcnote").textContent="نص طويل (~٣٠٠٠ حرف) لاختبار التقسيم والزمن."};
+$("copy").onclick=()=>navigator.clipboard.writeText($("out").textContent);
+$("copyrep").onclick=()=>navigator.clipboard.writeText($("rep").textContent);
+$("inp").value=S1;rep();
+</script>
+</body>
+</html>
