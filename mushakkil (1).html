@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>المُشَكِّل</title>
+<style>
+:root{--bg:#faf8f3;--fg:#1d1b16;--card:#fff;--bd:#d9d3c4;--ac:#1f5f4a;--bad:#a32;--hi:#d6e8ff;--lo:#ffd9cc}
+@media(prefers-color-scheme:dark){:root{--bg:#161512;--fg:#ece8dd;--card:#201e1a;--bd:#3a362e;--ac:#6cc3a2;--bad:#f08a7c;--hi:#223a5a;--lo:#6b3326}}
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:var(--bg);color:var(--fg);font:16px/1.7 system-ui,"Noto Naskh Arabic",sans-serif}
+h1{font-size:1.4rem;margin:0}.sub{opacity:.7;font-size:.85rem;margin-bottom:10px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
+textarea{width:100%;min-height:130px;font:inherit;font-size:1.1rem;padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--fg)}
+button,select{font:inherit;padding:8px 14px;margin:4px 0 4px 6px;border:1px solid var(--ac);background:var(--ac);color:#fff;border-radius:8px}
+select{background:var(--card);color:var(--fg)}button.s{background:transparent;color:var(--ac)}button:disabled{opacity:.45}
+label{margin-left:10px;white-space:nowrap}
+.res{font:1.5rem/2.4 "Amiri","Noto Naskh Arabic","Traditional Arabic",serif;white-space:pre-wrap;margin-bottom:8px}
+.w{border-radius:4px;cursor:pointer}.w.ed{background:var(--hi)}.w.lo{background:var(--lo)}
+.h{font-size:.85rem;color:var(--ac);font-weight:bold}.note{font-size:.8rem;opacity:.75}#st.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<h1>المُشَكِّل</h1>
+<div class="sub">تشكيل عربي يعمل على جهازك، ولا يُرسل النص إلى أي خادم.</div>
+<div class="card"><span id="st">…</span></div>
+
+<div class="card">
+<textarea id="inp" placeholder="أدخل النص العربي هنا"></textarea>
+<button id="go" disabled>تشكيل</button>
+<select id="mode"><option value="wasl">الوصل</option><option value="waqf">الوقف</option><option value="both">الوصل والوقف معًا</option></select>
+<label><input type="checkbox" id="ends"> أواخر الكلمات فقط</label>
+<label><input type="checkbox" id="conf" checked> تظليل الكلمات منخفضة الثقة</label>
+<label>الحد: <input type="range" id="thr" min="50" max="99" value="85" style="vertical-align:middle"> <span id="thv">85</span>%</label>
+<div class="note" id="prog"></div>
+</div>
+
+<div class="card"><div id="res"></div>
+<div class="note" id="hint"></div>
+<button class="s" id="copy" disabled>نسخ</button>
+<button class="s" id="save" disabled>حفظ TXT</button>
+<button class="s" id="undo" disabled>إلغاء التعديلات اليدوية</button>
+<div class="note">النموذج لا يخلو من الأخطاء، خصوصًا في الإعراب؛ راجع النتيجة. اضغط أي كلمة لتصحيحها (الحروف لا تتغير). النص الأصلي يبقى في المربع أعلاه.</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
+<script>
+const EXP="9779e1aca89cebc77a9b92037b7d700c422cdf6c3774d4883f4652f641f3f705";
+const BASES=["model/","https://huggingface.co/ichkil/ichkil/resolve/v0.3.0/"];
+const L=["","","\u064E","\u064F","\u0650","\u0652","\u0651","\u0651\u064E","\u0651\u064F","\u0651\u0650","\u064B","\u064C","\u064D","\u0651\u064B","\u0651\u064C","\u0651\u064D"];
+const WQ=[0,1,5,5,5,5,6,6,6,6,2,5,5,7,6,6]; // waqf: final vowel→sukun, tanwin→sukun (fatha-tanwin→fatha), shadda kept
+const PAUSE=/[،؛.؟!:;,?\n]/;
+const NRE=/[\u0671\u06CC\u06A9\u06C1\uFB50-\uFDFF\uFE70-\uFEFC]/g;
+const $=id=>document.getElementById(id);
+let session,cfg,unk,toks=[],ov={},words=[];
+
+function normalizeText(t){
+ t=t.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g,"").normalize("NFC");
+ t=Array.from(t).map(c=>{const p=c.codePointAt(0);return (p>=0xFB50&&p<=0xFDFF)||(p>=0xFE70&&p<=0xFEFF)?c.normalize("NFKC"):c}).join("");
+ t=t.replace(/\u0671/g,"\u0627").replace(/\u06CC/g,"\u064A").replace(/\u06A9/g,"\u0643").replace(/\u06C1/g,"\u0647").normalize("NFC");
+ return t.replace(/\s+/g," ").trim()}
+const strip=t=>normalizeText(t).replace(/[\u064B-\u065F\u0670\u0640]/g,"");
+const isLetter=c=>{const p=c.codePointAt(0);return (p>=0x621&&p<=0x63A)||(p>=0x641&&p<=0x64A)};
+function chunks(s,max=1000){const a=Array.from(s),o=[];let i=0;
+ while(i<a.length){let j=Math.min(i+max,a.length);
+  if(j<a.length){let k=j;while(k>i+max/2&&!/[\s،؛.؟!:]/.test(a[k-1]))k--;if(k>i+max/2)j=k}
+  o.push(a.slice(i,j).join("").trim());i=j}
+ return o.filter(Boolean)}
+const st=(t,bad)=>{$("st").textContent=t;$("st").className=bad?"bad":""};
+const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,"0")).join("");
+async function getBuf(url,prog){const r=await fetch(url,{cache:"force-cache"});
+ if(!r.ok)throw new Error(url+" → HTTP "+r.status);
+ const tot=+r.headers.get("content-length")||0;
+ if(!r.body)return new Uint8Array(await r.arrayBuffer());
+ const rd=r.body.getReader(),cs=[];let g=0;
+ for(;;){const{done,value}=await rd.read();if(done)break;cs.push(value);g+=value.length;prog&&prog(g,tot)}
+ const b=new Uint8Array(g);let o=0;for(const c of cs){b.set(c,o);o+=c.length}return b}
+async function fromAny(n,prog){let last;for(const b of BASES){try{return await getBuf(b+n,prog)}catch(e){last=e}}throw last}
+
+async function load(){
+ try{
+  if(!window.ort)throw new Error("تعذر تحميل ONNX Runtime (تحقق من الإنترنت)");
+  ort.env.wasm.numThreads=1;
+  st("جارٍ تحميل الإعدادات…");
+  cfg=JSON.parse(new TextDecoder().decode(await fromAny("config.json")));
+  if(!cfg.sym2id||!("<unk>" in cfg.sym2id))throw new Error("config.json لا يحوي sym2id/<unk>");
+  if(cfg.num_tags!==16)throw new Error("نسخة نموذج غير متوقعة: num_tags="+cfg.num_tags);
+  unk=cfg.sym2id["<unk>"];
+  const m=await fromAny("model.onnx",(g,t)=>st("جارٍ تحميل النموذج: "+(g/1048576).toFixed(1)+(t?" / "+(t/1048576).toFixed(1):"")+" MB"));
+  if(!(window.crypto&&crypto.subtle))throw new Error("يلزم HTTPS للتحقق من سلامة النموذج");
+  if(hex(await crypto.subtle.digest("SHA-256",m))!==EXP)throw new Error("بصمة النموذج لا تطابق v0.3.0؛ أُوقف التشغيل");
+  session=await ort.InferenceSession.create(m,{executionProviders:["wasm"],graphOptimizationLevel:"all"});
+  st("النموذج جاهز ✓ (Ichkil v0.3.0، يعمل محليًا)");$("go").disabled=false;
+ }catch(e){st("خطأ: "+e.message,1)}}
+
+async function chunk(s){
+ const ch=Array.from(s),ids=ch.map(c=>cfg.sym2id[c]??unk);
+ const o=await session.run({[session.inputNames[0]]:new ort.Tensor("int64",BigInt64Array.from(ids,BigInt),[1,ch.length])});
+ const lg=o[session.outputNames[0]];
+ if(lg.dims.length!==3||lg.dims[1]!==ch.length)throw new Error("شكل المخرجات غير متوقع ["+lg.dims+"]");
+ const nl=lg.dims[2],d=lg.data,lab=[],conf=[];
+ for(let i=0;i<ch.length;i++){let b=0;for(let k=1;k<nl;k++)if(d[i*nl+k]>d[i*nl+b])b=k;
+  let z=0;for(let k=0;k<nl;k++)z+=Math.exp(d[i*nl+k]-d[i*nl+b]);
+  lab.push(b);conf.push(1/z)}
+ return{ch,lab,conf}}
+
+function addChars(ch,lab,conf){let w=null;
+ ch.forEach((c,i)=>{if(isLetter(c)){if(!w){w={w:[],i:words.length};words.push(w);toks.push(w)}w.w.push([c,lab[i],conf[i]])}
+  else{w=null;toks.push({s:c})}})}
+
+function wtxt(w,waqf,ends){
+ if(ov[w.i]!==undefined&&!ends)return ov[w.i];
+ const n=w.w.length,lastCh=w.w[n-1][0];
+ const alifTail=n>1&&(lastCh==="\u0627"||lastCh==="\u0649")&&w.w[n-1][1]<=1; // tanwin-fatha sits before the alif
+ const endIdx=alifTail&&(w.w[n-2][1]===10||w.w[n-2][1]===13)?n-2:n-1;
+ let out="";
+ for(let k=0;k<n;k++){let l=w.w[k][1];
+  if(waqf&&(k===endIdx||k===n-1)){
+   if(l===10)l=(w.w[k][0]==="\u0629")?5:2;else l=WQ[l]}
+  if(ends&&k!==endIdx&&k!==n-1)l=1;
+  out+=w.w[k][0]+L[l]}
+ return out}
+
+function wconf(w,ends){
+ const n=w.w.length;let m=1;
+ for(let k=(ends?Math.max(0,n-2):0);k<n;k++)m=Math.min(m,w.w[k][2]);
+ return m}
+const isLow=(w,ends)=>$("conf").checked&&ov[w.i]===undefined&&wconf(w,ends)<(+$("thr").value/100);
+
+function build(waqf){
+ const f=document.createElement("div");f.className="res";const ends=$("ends").checked;
+ for(let p=0;p<toks.length;p++){const t=toks[p];
+  if(t.s!==undefined){f.append(t.s);continue}
+  let pause=false;
+  if(waqf){let q=p+1,acc="";while(q<toks.length&&toks[q].s!==undefined){acc+=toks[q].s;q++}pause=q>=toks.length||PAUSE.test(acc)}
+  const sp=document.createElement("span");sp.className="w"+(ov[t.i]!==undefined?" ed":"")+(isLow(t,ends)?" lo":"");sp.dataset.i=t.i;sp.title="ثقة النموذج: "+Math.round(wconf(t,ends)*100)+"%";
+  sp.textContent=wtxt(t,waqf&&pause,ends);f.append(sp)}
+ return f}
+
+function show(){
+ const m=$("mode").value,box=$("res");box.innerHTML="";
+ const add=(h,waqf)=>{if(m==="both"){const e=document.createElement("div");e.className="h";e.textContent=h;box.append(e)}box.append(build(waqf))};
+ if(m!=="waqf")add("الوصل",false);
+ if(m!=="wasl")add("الوقف (عند علامات الوقف ونهاية السطر)",true);
+ const E=$("ends").checked,low=words.filter(w=>isLow(w,E)).length;
+ $("hint").textContent=(E?"عرض أواخر الكلمات فقط. ":"")+($("conf").checked?"كلمات منخفضة الثقة (مظللة): "+low+" من "+words.length+". مرّر المؤشر على الكلمة لترى نسبة الثقة.":"");
+ const has=toks.length>0;$("copy").disabled=$("save").disabled=!has;$("undo").disabled=!Object.keys(ov).length}
+
+async function go(){
+ $("go").disabled=true;toks=[];words=[];ov={};$("res").innerHTML="";let hits=0,done=0;
+ try{
+  const lines=$("inp").value.split("\n"),total=strip($("inp").value).length;
+  for(let li=0;li<lines.length;li++){
+   hits+=(lines[li].match(NRE)||[]).length;const s=strip(lines[li]);
+   if(s){const cs=chunks(s);
+    for(let ci=0;ci<cs.length;ci++){const r=await chunk(cs[ci]);addChars(r.ch,r.lab,r.conf);done+=r.ch.length;
+     if(ci<cs.length-1)toks.push({s:" "});$("prog").textContent="جارٍ التشكيل… "+Math.min(100,Math.round(done/Math.max(1,total)*100))+"%";
+     await new Promise(r=>setTimeout(r))}}
+   if(li<lines.length-1)toks.push({s:"\n"})}
+  $("prog").textContent=hits?"تنبيه: غيّر التطبيع "+hits+" حرفًا في المدخل (مثل ٱ، ی، ک، ہ)؛ النتيجة مبنية على النص المطبَّع.":"";
+  show();
+ }catch(e){$("prog").textContent="خطأ: "+e.message}
+ $("go").disabled=false}
+
+function plain(){return Array.from($("res").querySelectorAll(".res")).map(e=>e.textContent).join("\n\n— — —\n\n")}
+$("go").onclick=go;$("mode").onchange=$("ends").onchange=$("conf").onchange=()=>toks.length&&show();
+$("thr").oninput=()=>{$("thv").textContent=$("thr").value;toks.length&&show()};
+$("res").onclick=e=>{const sp=e.target.closest(".w");if(!sp)return;
+ const w=words[+sp.dataset.i],cur=wtxt(w,false,false),v=prompt("صحّح الكلمة (الحروف لا تتغير):",cur);
+ if(v===null)return;
+ if(strip(v)!==strip(cur)){alert("رُفض التعديل: الحروف تغيّرت.");return}
+ ov[w.i]=v.trim();show()};
+$("undo").onclick=()=>{ov={};show()};
+$("copy").onclick=()=>navigator.clipboard.writeText(plain());
+$("save").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([plain()],{type:"text/plain;charset=utf-8"}));a.download="mushakkil.txt";a.click()};
+$("inp").value="إن العلم نور يهدي الإنسان إلى طريق الحق، ويعينه على فهم كتاب الله وسنة رسوله.";
+load();
+</script>
+</body>
+</html>
